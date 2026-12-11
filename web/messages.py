@@ -1,0 +1,304 @@
+"""LINE 訊息內容與 Bot 指令。純函式，可在終端機測試：
+    python messages.py 帳單
+"""
+from datetime import datetime, timedelta, timezone
+
+import db
+from config import PUBLIC_BASE_URL
+
+HELP = (
+    "🍪 零食櫃小幫手指令\n"
+    "・綁定 你的名字　（第一次使用先綁定）\n"
+    "・帳單　查自己本月欠多少\n"
+    "・全部帳單　看大家本月欠款\n"
+    "・排行　自首排行與熱門零食\n"
+    "・零食清單　看所有零食\n"
+    "・新增零食　把新零食放上秤登錄\n"
+    "・補貨 名稱 包數　例：補貨 乖乖 5\n"
+    "・待確認　看辨識不出來的紀錄\n"
+    "・確認 編號 名稱 包數　例：確認 12 乖乖 1\n"
+    "・略過 編號　不記帳\n"
+    "・說明　顯示這段說明"
+)
+
+SESSION_MINUTES = 5
+MIN_DELTA_G = 3.0
+
+
+# ---------- 推播內容 ----------
+
+def notification_messages(item: dict) -> list[dict]:
+    """依通知種類產生訊息；回傳空 list 代表不推播（但仍標記為已處理）。"""
+    src = item["source"]
+
+    if src == "low_stock":
+        return [_text(f"📦 {item['name']} 只剩 {item['stock_quantity']} 包，該補貨了！")]
+
+    if src == "tx":
+        if item.get("event_id"):
+            return []  # 自首的結帳由事件通知負責
+        return [_text(f"🍪 {item['user_name']} 拿了 {db.transaction_items_text(item['id'])}，記帳 {item['total_amount']} 元")]
+
+    # src == "event"
+    weight = f"{round(item['weight_diff_g'], 1)} g" if item.get("weight_diff_g") is not None else "不明"
+    if item["event_type"] == "unauthorized_removal" and item["status"] == "unclaimed":
+        msgs = [_text(f"🚨 抓到偷吃！\n時間：{item['tw_time']}\n重量少了：{weight}\n沒有人自首，已列入不明人士偷吃（#{item['id']}）")]
+        name = db.photo_name(item.get("photo_path"))
+        if name and PUBLIC_BASE_URL.startswith("https://"):
+            msgs.append({"type": "image", "url": f"{PUBLIC_BASE_URL}/photos/{name}"})
+        return msgs
+
+    if item["event_type"] == "unauthorized_removal" and item["status"] == "resolved":
+        tx = db.transaction_for_event(item["id"])
+        if not tx:
+            return []  # 被管理者略過
+        return [_text(f"✋ {item['user_name']} 自首了！\n拿了 {tx['items']}，記帳 {tx['total_amount']} 元")]
+
+    # 待確認（辨識不出來）
+    return [_text(
+        f"❓ 需要確認（#{item['id']}）\n{item['user_name'] or '有人'} 拿走約 {weight}，系統判斷不出是哪個零食\n"
+        f"請回覆：確認 {item['id']} 名稱 包數\n或：略過 {item['id']}"
+    )]
+
+
+def monthly_summary(month: str) -> str:
+    lines = [f"🧾 {month} 零食帳單"]
+    for b in db.balances(month):
+        lines.append(f"・{b['name']}：{b['owed']} 元（{b['items']} 包）")
+    un = db.unclaimed_thefts(month)
+    if un["count"]:
+        lines.append(f"・不明人士偷吃：{un['count']} 次（共 {un['weight_g']} g）")
+    return "\n".join(lines)
+
+
+def _text(t: str) -> dict:
+    return {"type": "text", "text": t}
+
+
+# ---------- 新增零食 ----------
+
+def expire_stale_session() -> bool:
+    s = db.get_session()
+    if not s:
+        return False
+    started = datetime.fromisoformat(s["started_at"].replace("Z", "+00:00"))
+    if datetime.now(timezone.utc) - started > timedelta(minutes=SESSION_MINUTES):
+        db.end_session()
+        return True
+    return False
+
+
+def _parse_name_numbers(text: str, numbers: int):
+    """「乖乖 20 5」→ ('乖乖', [20, 5])。最後 numbers 個必須是正整數，名稱可以有空白。"""
+    parts = text.split()
+    if len(parts) < numbers + 1 or not all(p.isdigit() and int(p) > 0 for p in parts[-numbers:]):
+        return None
+    return " ".join(parts[:-numbers]), [int(p) for p in parts[-numbers:]]
+
+
+def handle_register(text: str, line_user_id: str | None) -> str | None:
+    expire_stale_session()
+    session = db.get_session()
+
+    if text == "新增零食":
+        if not line_user_id:
+            return "抓不到你的 LINE ID，請再試一次"
+        if session and session["line_user_id"] != line_user_id:
+            return "⏳ 有人正在登錄零食，請等他完成（或 5 分鐘後自動取消）"
+        scale = db.get_scale()
+        if not db.scale_online(scale):
+            return "⚠️ 收不到秤的即時重量（秤的程式沒在執行，或 B 還沒接上 scale_state），暫時無法登錄"
+        if not scale["stable"]:
+            return "秤還在晃動，請先別碰零食櫃，幾秒後再傳一次「新增零食」"
+        db.start_session(line_user_id, scale["weight_g"])
+        return (
+            "📦 進入登錄模式（暫停記帳）\n"
+            f"目前秤重：{scale['weight_g']} g\n\n"
+            "請把要登錄的零食放上秤，放好後傳「好了」\n"
+            "・放越多包越準，例如放 5 包\n"
+            "・隨時可以傳「取消」"
+        )
+
+    if not session or session["line_user_id"] != line_user_id:
+        return None
+
+    if text == "取消":
+        db.end_session()
+        return "已取消登錄，恢復正常記帳"
+
+    if session["step"] == "wait_place":
+        if text != "好了":
+            return "放好零食後請傳「好了」，或傳「取消」"
+        scale = db.get_scale()
+        if not db.scale_online(scale) or not scale["stable"]:
+            return "秤還在晃動或沒有回應，等幾秒再傳一次「好了」"
+        delta = round(scale["weight_g"] - session["baseline_g"], 1)
+        if delta < MIN_DELTA_G:
+            return f"沒偵測到重量增加（變化 {delta} g），請確認零食有放上秤，再傳「好了」"
+        db.update_session("wait_name", delta)
+        return (
+            f"⚖️ 偵測到增加 {delta} g\n\n"
+            "請輸入：名稱 價格 包數\n"
+            "例如：乖乖 20 5（放了 5 包、每包 20 元）\n"
+            "只放 1 包可以省略包數：乖乖 20"
+        )
+
+    if session["step"] == "wait_name":
+        parsed = _parse_name_numbers(text, 2) or _parse_name_numbers(text, 1)
+        if not parsed:
+            return "格式不對喔，請輸入：名稱 價格 包數\n例如：乖乖 20 5"
+        name, nums = parsed
+        price, qty = nums[0], (nums[1] if len(nums) > 1 else 1)
+        unit = round(session["measured_g"] / qty, 2)
+        result = db.save_product(name, unit, price, qty)
+        db.end_session()
+        lines = [
+            f"✅ 已{'更新' if result == 'updated' else '登錄'}：{name}",
+            f"單包 {unit} g｜{price} 元｜庫存 +{qty}",
+            "已恢復正常記帳",
+        ]
+        close = db.similar_products(unit, name)
+        if close:
+            names = "、".join(f"{c['name']}（{c['unit_weight_g']} g）" for c in close)
+            lines.append(f"\n⚠️ 跟 {names} 重量很接近，拿取時可能會判斷錯")
+        return "\n".join(lines)
+
+    return None
+
+
+# ---------- 補貨與待確認（呼叫 B 的 core 函式） ----------
+
+def handle_restock(text: str) -> str:
+    from core.inventory import confirm_restock, create_restock_event
+
+    parsed = _parse_name_numbers(text[2:].strip(), 1)
+    if not parsed:
+        return "請輸入：補貨 名稱 包數\n例如：補貨 乖乖 5"
+    name, (qty,) = parsed
+    product = db.find_product(name)
+    if not product:
+        return f"找不到「{name}」，傳「零食清單」看有哪些"
+    event_id = create_restock_event(database_path=db.DB_PATH)
+    confirm_restock(event_id, {product["id"]: qty}, database_path=db.DB_PATH)
+    return f"📦 已補貨：{name} +{qty} 包（目前 {product['stock_quantity'] + qty} 包）"
+
+
+def handle_review_list() -> str:
+    items = db.review_events()
+    if not items:
+        return "👍 沒有需要確認的紀錄"
+    lines = ["❓ 待確認的紀錄"]
+    for e in items:
+        w = f"{round(e['weight_diff_g'], 1)} g" if e["weight_diff_g"] is not None else "不明重量"
+        lines.append(f"・#{e['id']}　{e['tw_time'][5:]}　{e['user_name']}　{w}")
+    lines.append("\n回覆「確認 編號 名稱 包數」或「略過 編號」")
+    return "\n".join(lines)
+
+
+def handle_confirm(text: str) -> str:
+    from core.transaction import record_purchase
+
+    parts = text.split()
+    # 確認 12 乖乖 1 [巧克力 2 ...]
+    if len(parts) < 4 or not parts[1].isdigit() or len(parts[2:]) % 2:
+        return "請輸入：確認 編號 名稱 包數\n例如：確認 12 乖乖 1\n多種零食：確認 12 乖乖 1 巧克力 1"
+    event_id = int(parts[1])
+    event = next((e for e in db.review_events() if e["id"] == event_id), None)
+    if not event:
+        return f"#{event_id} 不是待確認的紀錄，傳「待確認」看清單"
+    quantities = {}
+    for name, qty in zip(parts[2::2], parts[3::2]):
+        product = db.find_product(name)
+        if not product or not qty.isdigit() or int(qty) <= 0:
+            return f"「{name} {qty}」看不懂，名稱要跟零食清單一樣，包數要是正整數"
+        quantities[product["id"]] = quantities.get(product["id"], 0) + int(qty)
+    try:
+        _, amount = record_purchase(f"review:{event_id}", event["user_id"], quantities,
+                                    event_id=event_id, database_path=db.DB_PATH)
+    except ValueError as err:
+        return f"記帳失敗：{err}"
+    return f"✅ 已確認 #{event_id}：{event['user_name']} 記帳 {amount} 元"
+
+
+def handle_dismiss(text: str) -> str:
+    parts = text.split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return "請輸入：略過 編號"
+    if db.dismiss_event(int(parts[1])):
+        return f"已略過 #{parts[1]}，不記帳"
+    return f"#{parts[1]} 不是待確認的紀錄"
+
+
+# ---------- Bot 指令入口 ----------
+
+def handle_command(text: str, line_user_id: str | None) -> str | None:
+    text = text.strip()
+    month = db.current_month()
+
+    answer = handle_register(text, line_user_id)
+    if answer is not None:
+        return answer
+
+    if text in ("說明", "help", "指令"):
+        return HELP
+
+    if text.startswith("綁定"):
+        name = text[2:].strip()
+        if not name:
+            return "請輸入：綁定 你的名字"
+        if not line_user_id:
+            return "抓不到你的 LINE ID，請再試一次"
+        if db.bind_line(name, line_user_id):
+            return f"✅ 已綁定：{name}"
+        names = "、".join(u["name"] for u in db.users()) or "（還沒有使用者）"
+        return f"找不到「{name}」。目前的使用者有：{names}"
+
+    if text in ("帳單", "我欠多少"):
+        user = db.find_user_by_line(line_user_id) if line_user_id else None
+        if not user:
+            return "你還沒綁定喔，請先輸入：綁定 你的名字"
+        items = db.user_bill(user["id"], month)
+        lines = [f"🧾 {user['name']} 的 {month} 帳單"]
+        lines += [f"・{i['product']} ×{i['qty']}：{i['amount']} 元" for i in items] or ["・本月還沒拿零食"]
+        lines.append(f"合計：{sum(i['amount'] for i in items)} 元")
+        return "\n".join(lines)
+
+    if text == "全部帳單":
+        return monthly_summary(month)
+
+    if text == "排行":
+        lines = [f"🏆 {month} 自首排行"]
+        ranked = sorted((b for b in db.balances(month) if b["thefts"]), key=lambda b: b["thefts"], reverse=True)
+        lines += [f"・{b['name']}：{b['thefts']} 次" for b in ranked] or ["・本月大家都很乖"]
+        un = db.unclaimed_thefts(month)
+        if un["count"]:
+            lines.append(f"・不明人士偷吃：{un['count']} 次")
+        lines.append("\n🔥 熱門零食")
+        lines += [f"・{p['name']}：{p['qty']} 包" for p in db.popular_products(month)[:3]] or ["・還沒有紀錄"]
+        return "\n".join(lines)
+
+    if text == "零食清單":
+        items = db.products()
+        if not items:
+            return "還沒有任何零食，傳「新增零食」開始登錄"
+        return "📋 零食清單\n" + "\n".join(
+            f"・{p['name']}：{p['unit_weight_g']} g／{p['unit_price']} 元／庫存 {p['stock_quantity']}" for p in items
+        )
+
+    if text.startswith("補貨"):
+        return handle_restock(text)
+    if text == "待確認":
+        return handle_review_list()
+    if text.startswith("確認"):
+        return handle_confirm(text)
+    if text.startswith("略過"):
+        return handle_dismiss(text)
+
+    return None
+
+
+if __name__ == "__main__":
+    import sys
+
+    db.init_db()
+    print(handle_command(" ".join(sys.argv[1:]) or "說明", "U_terminal_test") or "(不是指令)")

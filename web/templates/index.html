@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>誰偷吃？零食櫃儀表板</title>
+<style>
+  :root { --bg:#FFF7EC; --card:#FFFDF8; --line:#EADBC8; --ink:#2B2118; --muted:#75655A; --accent:#E8622C; --accent-ink:#B8430F; --warn-bg:#FBE3D3; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:"Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif; }
+  header { background:var(--ink); color:var(--bg); padding:20px 28px; display:flex; align-items:baseline; gap:16px; flex-wrap:wrap; }
+  header h1 { margin:0; font-size:28px; }
+  header span { color:#E6D5C2; font-size:15px; }
+  main { max-width:1200px; margin:0 auto; padding:24px; display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:20px; }
+  .card { background:var(--card); border:2px solid var(--line); border-radius:16px; padding:20px 22px; }
+  .card h2 { margin:0 0 14px; font-size:19px; color:var(--accent-ink); }
+  .wide { grid-column:1 / -1; }
+  table { width:100%; border-collapse:collapse; font-size:16px; }
+  th, td { text-align:left; padding:9px 6px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; font-size:14px; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .big { font-size:40px; font-weight:800; }
+  .muted { color:var(--muted); font-size:14px; }
+  .tag { display:inline-block; padding:2px 10px; border-radius:999px; font-size:13px; font-weight:700; white-space:nowrap; }
+  .k-purchase { background:#E7EFE4; color:#2F5A2A; }
+  .k-unauthorized_removal { background:var(--accent); color:#2B2118; }
+  .k-pending_review { background:#E4ECF5; color:#24476E; }
+  .k-restock { background:#EFE9F5; color:#4F3A6E; }
+  tr.new { animation:flash 2s ease-out; }
+  @keyframes flash { from { background:var(--warn-bg); } to { background:transparent; } }
+  .low { color:var(--accent-ink); font-weight:700; }
+  a { color:var(--accent-ink); }
+  .alert { background:var(--warn-bg); border-color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>🍪 誰偷吃？零食櫃儀表板</h1>
+  <span id="month"></span>
+  <span id="updated" style="margin-left:auto"></span>
+</header>
+<main>
+  <section class="card">
+    <h2>本月欠款</h2>
+    <table>
+      <thead><tr><th>姓名</th><th class="num">包數</th><th class="num">自首</th><th class="num">欠款</th></tr></thead>
+      <tbody id="balances"></tbody>
+    </table>
+  </section>
+
+  <section class="card" id="unclaimed-card">
+    <h2>不明人士偷吃</h2>
+    <div class="big" id="unclaimed-count">0 次</div>
+    <div class="muted" id="unclaimed-weight"></div>
+  </section>
+
+  <section class="card" id="review-card">
+    <h2>待確認</h2>
+    <div class="big" id="review-count">0 筆</div>
+    <div class="muted" id="review-list">在 LINE 傳「待確認」處理</div>
+  </section>
+
+  <section class="card" id="scale-card">
+    <h2>秤的即時狀態</h2>
+    <div class="big" id="scale-weight">— g</div>
+    <div class="muted" id="scale-mode"></div>
+  </section>
+
+  <section class="card">
+    <h2>零食庫存</h2>
+    <table>
+      <thead><tr><th>品項</th><th class="num">單價</th><th class="num">單包重</th><th class="num">庫存</th></tr></thead>
+      <tbody id="products"></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>本月熱門零食</h2>
+    <table><tbody id="popular"></tbody></table>
+  </section>
+
+  <section class="card wide">
+    <h2>最近紀錄</h2>
+    <table>
+      <thead><tr><th>時間</th><th>類型</th><th>使用者</th><th>內容</th><th class="num">金額</th><th>照片</th></tr></thead>
+      <tbody id="recent"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+let seen = null;
+
+function cell(row, text, cls) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (cls) td.className = cls;
+  row.appendChild(td);
+  return td;
+}
+
+function fill(id, items, build, emptyText, cols) {
+  const tbody = document.getElementById(id);
+  tbody.replaceChildren();
+  if (!items.length) {
+    const tr = tbody.insertRow();
+    const td = cell(tr, emptyText, "muted");
+    td.colSpan = cols;
+    return;
+  }
+  items.forEach(item => { const tr = document.createElement("tr"); build(tr, item); tbody.appendChild(tr); });
+}
+
+async function refresh() {
+  try {
+    const d = await (await fetch("/api/dashboard")).json();
+    document.getElementById("month").textContent = d.month + " 月份";
+    document.getElementById("updated").textContent = "更新於 " + new Date().toLocaleTimeString("zh-TW");
+
+    fill("balances", d.balances, (tr, b) => {
+      cell(tr, b.name); cell(tr, b.items, "num"); cell(tr, b.thefts, "num"); cell(tr, b.owed + " 元", "num");
+    }, "還沒有使用者", 4);
+
+    document.getElementById("unclaimed-count").textContent = d.unclaimed.count + " 次";
+    document.getElementById("unclaimed-weight").textContent = d.unclaimed.count ? "共少了 " + d.unclaimed.weight_g + " g" : "本月沒有";
+    document.getElementById("unclaimed-card").classList.toggle("alert", d.unclaimed.count > 0);
+
+    document.getElementById("review-count").textContent = d.review.length + " 筆";
+    document.getElementById("review-list").textContent = d.review.length
+      ? d.review.map(e => "#" + e.id + " " + e.user_name).join("、") + "｜在 LINE 傳「待確認」處理"
+      : "沒有需要確認的紀錄";
+    document.getElementById("review-card").classList.toggle("alert", d.review.length > 0);
+
+    const s = d.scale, reg = s.mode === "register";
+    document.getElementById("scale-weight").textContent = s.online ? s.weight_g + " g" : "離線";
+    document.getElementById("scale-mode").textContent = !s.online
+      ? "沒有收到秤的資料（B 尚未接上 scale_state）"
+      : (reg ? "📦 登錄模式中（暫停記帳）" : "正常記帳中") + (s.stable ? "" : "｜讀數不穩定");
+    document.getElementById("scale-card").classList.toggle("alert", reg);
+
+    fill("products", d.products, (tr, p) => {
+      const low = p.stock_quantity <= d.low_stock;
+      cell(tr, p.name); cell(tr, p.unit_price + " 元", "num"); cell(tr, p.unit_weight_g + " g", "num");
+      cell(tr, p.stock_quantity + " 包" + (low ? "（快沒了）" : ""), low ? "num low" : "num");
+    }, "還沒有零食", 4);
+
+    fill("popular", d.popular, (tr, p) => { cell(tr, p.name); cell(tr, p.qty + " 包", "num"); }, "本月還沒有紀錄", 2);
+
+    const keys = new Set(d.recent.map(r => r.key));
+    fill("recent", d.recent, (tr, r) => {
+      if (seen && !seen.has(r.key)) tr.className = "new";
+      cell(tr, r.time.slice(5));
+      const t = cell(tr, "");
+      const tag = document.createElement("span");
+      tag.className = "tag k-" + r.kind;
+      tag.textContent = r.label;
+      t.appendChild(tag);
+      cell(tr, r.user || "—");
+      cell(tr, r.detail || "");
+      cell(tr, r.amount === null ? "" : r.amount + " 元", "num");
+      const p = cell(tr, "");
+      if (r.photo) {
+        const a = document.createElement("a");
+        a.href = "/photos/" + encodeURIComponent(r.photo);
+        a.target = "_blank";
+        a.textContent = "查看";
+        p.appendChild(a);
+      }
+    }, "還沒有紀錄", 6);
+    seen = keys;
+  } catch (err) {
+    document.getElementById("updated").textContent = "連線失敗，重試中…";
+  }
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
