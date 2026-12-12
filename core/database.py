@@ -2,12 +2,16 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from .recognition import PRODUCTS
-
-
 DATABASE_DIR = Path(__file__).resolve().parents[1] / "database"
 DEFAULT_DATABASE_PATH = DATABASE_DIR / "snack.db"
 SCHEMA_PATH = DATABASE_DIR / "schema.sql"
+
+_SEED_PRODUCTS = (
+    (1, "測試物品", 18.16, 10),
+    (2, "乖乖", 50, 20),
+    (3, "洋芋片", 70, 30),
+    (4, "巧克力", 30, 15),
+)
 
 
 def connect_database(
@@ -56,12 +60,8 @@ def _allow_users_without_credentials(connection: sqlite3.Connection) -> None:
 def initialize_database(
     database_path: str | Path = DEFAULT_DATABASE_PATH,
 ) -> None:
-    """Create tables and seed products from the recognition catalog."""
+    """Create tables and seed the initial product rows."""
     schema = SCHEMA_PATH.read_text(encoding="utf-8")
-    product_rows = [
-        (product["id"], product["name"], product["weight"], product["price"])
-        for product in PRODUCTS
-    ]
 
     with closing(connect_database(database_path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = OFF")
@@ -73,7 +73,7 @@ def initialize_database(
             VALUES (?, ?, ?, ?)
             ON CONFLICT(id) DO NOTHING
             """,
-            product_rows,
+            _SEED_PRODUCTS,
         )
         if connection.execute("PRAGMA foreign_key_check").fetchone():
             raise sqlite3.IntegrityError("Database foreign key check failed")

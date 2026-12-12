@@ -20,6 +20,16 @@ CREATE TABLE IF NOT EXISTS products (
     )
 );
 
+-- B 更新秤重，C 切換登錄模式。兩邊共用 id = 1 的一筆資料。
+CREATE TABLE IF NOT EXISTS scale_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    weight_g REAL NOT NULL DEFAULT 0,
+    stable INTEGER NOT NULL DEFAULT 1,
+    mode TEXT NOT NULL DEFAULT 'normal' CHECK (mode IN ('normal', 'register')),
+    updated_at TEXT
+);
+INSERT OR IGNORE INTO scale_state (id) VALUES (1);
+
 -- 異常與補貨事件表。event_type 是事件類型，status 是處理狀態，user_id 可記錄關聯的使用者。
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,

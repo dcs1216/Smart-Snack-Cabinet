@@ -14,7 +14,7 @@ C 自己的資料都放在 `c_` 開頭的表，不修改 B 的表結構。
 | `line_client.py` | LINE 推播／回覆；沒金鑰時只印在終端機 |
 | `monthly_bill.py` | 月結帳單 |
 | `simulate.py` | 模擬器：用 B 的狀態機產生拿取、偷吃、自首、待確認；也有假秤 |
-| `c_schema.sql` | C 自己的表 + `scale_state`（需要 B 配合） |
+| `c_schema.sql` | C 自己的表（共用的 `scale_state` 由核心資料庫初始化） |
 | `templates/index.html` | 儀表板頁面 |
 
 ## 安裝（Windows，在 `web` 資料夾裡）
@@ -75,11 +75,11 @@ python simulate.py scale                  # 假秤，用來測「新增零食」
 | 商品 `stock_quantity` ≤ `LOW_STOCK` | 📦 該補貨了（補貨後才會再提醒） |
 | 一般交易 | 預設不推播（`NOTIFY_TAKE=true` 才發） |
 
-## C 對 B／A 的需求（尚待確認）
+## B、C、A 整合介面
 
-1. **`scale_state`**（`c_schema.sql` 會自動建立）：B 每讀到一次穩定重量就寫入 `weight_g`、`stable`、`updated_at`（UTC）。超過 30 秒沒更新，C 會視為秤離線，不讓登錄。
-2. **登錄模式**：`scale_state.mode = 'register'` 時，狀態機要暫停判斷。
-3. **辨識讀資料庫**：`core/recognition.py` 目前用寫死的 `PRODUCTS`，新登錄的零食認不出來，需要改成讀 `products` 表。
+1. **`scale_state`**：B 的 `observe_weight()` 更新 `weight_g`、`stable`、`updated_at`（UTC）。秤不穩時會保留最後一筆穩定重量，並寫入 `stable = 0`。硬體需要持續回報，超過 30 秒沒更新時，C 會視為秤離線。
+2. **登錄模式**：`scale_state.mode = 'register'` 時，狀態機繼續回報重量並暫停新的取用及異常判斷。恢復正常模式後，以第一筆穩定重量作為新的基準。
+3. **辨識讀資料庫**：`core/recognition.py` 從 `products` 表讀取資料，零食登錄完成後即可參與辨識。
 4. **`add_product()`**（選配）：B 若在 `core.inventory` 提供 `add_product(name, unit_weight_g, unit_price, quantity, database_path)`，C 會自動改用它；沒有就直接 INSERT `products`。
 5. **照片**：A 拍照後把**檔名**寫進 `events.photo_path`，照片放在 `PHOTO_DIR`（預設 repo 根目錄的 `photos/`）。
 6. **略過**：`略過` 會把事件改成 `status='resolved'、reason='dismissed_by_admin'`，這是 C 唯一會寫 B 事件表的地方。
