@@ -429,6 +429,15 @@ def find_user_by_line(line_user_id: str) -> dict | None:
     )
 
 
+def unbind_line(line_user_id: str) -> str | None:
+    """解除自己的 LINE 綁定，回傳原本綁定的名字；沒綁定就回傳 None。"""
+    user = find_user_by_line(line_user_id)
+    if not user:
+        return None
+    _execute("DELETE FROM c_line_users WHERE line_user_id = ?", (line_user_id,))
+    return user["name"]
+
+
 def bind_line(name: str, line_user_id: str) -> bool:
     conn = connect()
     try:

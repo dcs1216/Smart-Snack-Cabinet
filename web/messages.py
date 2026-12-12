@@ -9,6 +9,7 @@ from config import PUBLIC_BASE_URL
 HELP = (
     "🍪 零食櫃小幫手指令\n"
     "・綁定 你的名字　（第一次使用先綁定）\n"
+    "・解除綁定　取消自己的綁定\n"
     "・帳單　查自己本月欠多少\n"
     "・全部帳單　看大家本月欠款\n"
     "・排行　自首排行與熱門零食\n"
@@ -241,6 +242,10 @@ def handle_command(text: str, line_user_id: str | None) -> str | None:
 
     if text in ("說明", "help", "指令"):
         return HELP
+
+    if text == "解除綁定":
+        name = db.unbind_line(line_user_id) if line_user_id else None
+        return f"已解除綁定：{name}" if name else "你目前沒有綁定任何人"
 
     if text.startswith("綁定"):
         name = text[2:].strip()
