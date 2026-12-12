@@ -1,9 +1,9 @@
 """模擬器：用 B 真正的 CabinetStateMachine 產生資料，等 A 的硬體好了就不需要它。
 
-    python simulate.py reset                 # 重建資料庫，放入使用者、庫存與本月假紀錄
-    python simulate.py buy 巧克力 王宇崴      # 刷卡拿一包
-    python simulate.py theft 巧克力           # 沒刷卡被拿走，10 秒沒人自首 → 偷吃
-    python simulate.py confess 巧克力 陳帝通  # 沒刷卡被拿走，但有人按按鈕自首
+    python simulate.py reset                  # 重建測試資料庫，商品與交易從 0 開始
+    python simulate.py buy "零食名稱" 王宇崴   # 刷卡拿一包已登錄的零食
+    python simulate.py theft "零食名稱"       # 沒刷卡被拿走，10 秒沒人自首 → 偷吃
+    python simulate.py confess "零食名稱" 陳帝通  # 沒刷卡被拿走，但有人按按鈕自首
     python simulate.py review 王宇崴          # 刷卡拿了辨識不出來的東西 → 待確認
     python simulate.py live                   # 每 8 秒隨機一種情況
     python simulate.py scale                  # 假秤：手動改重量（模擬 B 寫 scale_state）
@@ -15,14 +15,12 @@ import struct
 import sys
 import time
 import zlib
-from datetime import datetime, timedelta, timezone
+from contextlib import closing
 
 import db
 from config import DB_PATH, PHOTO_DIR
 
 USERS = [("莊愷鴻", "A1B2C3D4", "btn1"), ("陳帝通", "B2C3D4E5", "btn2"), ("王宇崴", "C3D4E5F6", "btn3")]
-# 測試物品庫存保持 0：它跟其他零食的組合重量太接近，有庫存時乖乖、洋芋片會被判成「待確認」
-RESTOCK = {"乖乖": 15, "洋芋片": 10, "巧克力": 15}
 START_WEIGHT = 2000.0
 
 
@@ -60,10 +58,13 @@ def _user(name: str):
 
 
 def _product(name: str) -> dict:
-    p = db.find_product(name)
-    if not p:
-        raise SystemExit(f"沒有這個零食：{name}（可用：{'、'.join(x['name'] for x in db.products())}）")
-    return p
+    product = db.find_product(name)
+    if product:
+        return product
+    names = "、".join(product["name"] for product in db.products())
+    if not names:
+        raise SystemExit("商品清單是空的，請先用 LINE「新增零食」登錄品項。")
+    raise SystemExit(f"沒有這個零食：{name}（可用：{names}）")
 
 
 def _print(updates):
@@ -131,49 +132,25 @@ def review(user_name: str):
 
 
 def reset():
-    from core.inventory import confirm_restock, create_restock_event
-
     for suffix in ("", "-wal", "-shm"):
         f = DB_PATH.with_name(DB_PATH.name + suffix)
         if f.exists():
             f.unlink()
     db.init_db()
-    conn = db.connect()
-    conn.executemany("INSERT INTO users (name, rfid_uid, button_id) VALUES (?, ?, ?)", USERS)
-    conn.commit()
-    conn.close()
-    event_id = create_restock_event(database_path=DB_PATH)
-    confirm_restock(event_id, {_product(n)["id"]: q for n, q in RESTOCK.items()}, database_path=DB_PATH)
+    with closing(db.connect()) as conn, conn:
+        conn.executemany("INSERT INTO users (name, rfid_uid, button_id) VALUES (?, ?, ?)", USERS)
     db.set_scale(START_WEIGHT)
-
-    random.seed(7)
-    for _ in range(14):
-        buy(random.choice(list(RESTOCK)), random.choice(USERS)[0])
-    theft("巧克力")
-    theft("乖乖", confess_by="陳帝通")
-
-    # 把假紀錄分散到這個月的不同時間
-    now = datetime.now(timezone.utc)
-    start = now.replace(day=1, hour=1, minute=0, second=0, microsecond=0)
-    span = max((now - start).total_seconds() - 3600, 3600)
-    conn = db.connect()
-    for table in ("transactions", "events"):
-        for (row_id,) in conn.execute(f"SELECT id FROM {table}").fetchall():
-            ts = start + timedelta(seconds=random.uniform(0, span))
-            conn.execute(f"UPDATE {table} SET occurred_at = ? WHERE id = ?",
-                         (ts.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", row_id))
-    conn.commit()
-    conn.close()
-    for item in db.pending_notifications(include_tx=True):  # 歷史資料不推播
-        db.mark_notified(item["source"], item["id"], item["status"])
     print(f"\n✅ 已建立測試資料庫：{DB_PATH}")
 
 
 def live(every: float = 8):
     print(f"每 {every} 秒隨機產生一種情況，Ctrl+C 結束")
     while True:
+        in_stock = [product["name"] for product in db.products() if product["stock_quantity"] > 0]
+        if not in_stock:
+            raise SystemExit("目前沒有可用庫存，請先用 LINE「新增零食」或補貨。")
         r = random.random()
-        name, user = random.choice(list(RESTOCK)), random.choice(USERS)[0]
+        name, user = random.choice(in_stock), random.choice(USERS)[0]
         if r < 0.65:
             buy(name, user)
         elif r < 0.8:

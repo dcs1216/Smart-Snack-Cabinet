@@ -24,10 +24,9 @@ python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
 copy .env.example .env
-python simulate.py reset
 ```
 
-`simulate.py reset` 會**清空並重建** `database/snack.db`，只能在測試時用。
+正式展示使用新資料庫時，直接啟動服務即可從空白商品清單開始。
 
 ## 執行
 
@@ -36,16 +35,20 @@ python simulate.py reset
 | 1 網頁 | `python app.py` → http://localhost:5000 |
 | 2 通道 | `& "C:\Program Files (x86)\cloudflared\cloudflared.exe" tunnel --protocol http2 --url http://localhost:5000` |
 | 3 通知 | `python notifier.py` |
-| 4 模擬 | `python simulate.py buy 巧克力 王宇崴` 等（見下方） |
+| 4 模擬 | `python simulate.py buy "零食名稱" 王宇崴` 等（見下方） |
 
 每次開通道網址都會變：更新 `.env` 的 `PUBLIC_BASE_URL` → 重啟 `app.py` → LINE Developers 的 Webhook URL 改成 `新網址/callback` → Verify。
 
 ## 模擬器
 
+`python simulate.py reset` 會**清空並重建** `DB_PATH` 指向的測試資料庫（預設 `database/snack.db`）。重建後會加入模擬使用者並初始化假秤，商品、庫存和交易從 0 開始。
+
+先用 LINE「新增零食」登錄品項，再把指令中的「零食名稱」換成已登錄的名稱。隨機模擬 `live` 會選用有庫存的品項。
+
 ```
-python simulate.py buy 巧克力 王宇崴      # 刷卡拿一包
-python simulate.py theft 洋芋片           # 偷吃（10 秒沒人自首）
-python simulate.py confess 乖乖 陳帝通    # 偷拿後按按鈕自首
+python simulate.py buy "零食名稱" 王宇崴    # 刷卡拿一包
+python simulate.py theft "零食名稱"        # 偷吃（10 秒沒人自首）
+python simulate.py confess "零食名稱" 陳帝通  # 偷拿後按按鈕自首
 python simulate.py review 王宇崴          # 辨識不出來 → 待確認
 python simulate.py live                   # 隨機情境（LINE 推播模式下別用，會耗則數）
 python simulate.py scale                  # 假秤，用來測「新增零食」
@@ -83,4 +86,3 @@ python simulate.py scale                  # 假秤，用來測「新增零食」
 4. **`add_product()`**（選配）：B 若在 `core.inventory` 提供 `add_product(name, unit_weight_g, unit_price, quantity, database_path)`，C 會自動改用它；沒有就直接 INSERT `products`。
 5. **照片**：A 拍照後把**檔名**寫進 `events.photo_path`，照片放在 `PHOTO_DIR`（預設 repo 根目錄的 `photos/`）。
 6. **略過**：`略過` 會把事件改成 `status='resolved'、reason='dismissed_by_admin'`，這是 C 唯一會寫 B 事件表的地方。
-7. **辨識撞重量**：`測試物品` 有庫存時，乖乖（50g ≈ 測試物品+巧克力）和洋芋片（70g ≈ 測試物品+乖乖）都會出現多個候選，一律變成待確認。建議移除測試物品，或換重量差比較大的零食。
