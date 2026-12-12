@@ -49,7 +49,6 @@ def _machine():
 
 
 def _set_weight(sm, weight: float):
-    db.set_scale(weight)  # 模擬 B：把重量寫進 scale_state
     return sm.observe_weight(weight, stable=True)
 
 

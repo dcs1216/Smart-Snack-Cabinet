@@ -27,15 +27,3 @@ CREATE TABLE IF NOT EXISTS c_register_session (
     measured_g   REAL,
     started_at   TEXT
 );
-
--- 秤的即時狀態（只有一列）。【需要 B 配合】
--- B 在讀到穩定重量時更新 weight_g / stable / updated_at；
--- C 在新增零食時把 mode 改成 'register'，B 看到要暫停判斷。
-CREATE TABLE IF NOT EXISTS scale_state (
-    id         INTEGER PRIMARY KEY CHECK (id = 1),
-    weight_g   REAL NOT NULL DEFAULT 0,
-    stable     INTEGER NOT NULL DEFAULT 1,
-    mode       TEXT NOT NULL DEFAULT 'normal' CHECK (mode IN ('normal', 'register')),
-    updated_at TEXT
-);
-INSERT OR IGNORE INTO scale_state (id) VALUES (1);

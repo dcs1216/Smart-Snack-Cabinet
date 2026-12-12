@@ -1,22 +1,35 @@
+import sqlite3
+from contextlib import closing
 from itertools import combinations_with_replacement
 
-PRODUCTS = [
-    {"id": 1, "name": "測試物品", "weight": 18.16, "price": 10},
-    {"id": 2, "name": "乖乖", "weight": 50, "price": 20},
-    {"id": 3, "name": "洋芋片", "weight": 70, "price": 30},
-    {"id": 4, "name": "巧克力", "weight": 30, "price": 15},
-]
+if __package__:
+    from .database import connect_database, initialize_database
+else:
+    from database import connect_database, initialize_database
 
 TOLERANCE = 0.10
 MAX_ITEMS = 3
 
 
+def _load_products(connection: sqlite3.Connection | None) -> list[dict]:
+    if connection is None:
+        with closing(connect_database()) as default_connection:
+            return _load_products(default_connection)
+
+    return [
+        {"id": product_id, "name": name, "weight": weight, "price": price}
+        for product_id, name, weight, price in connection.execute(
+            "SELECT id, name, unit_weight_g, unit_price FROM products ORDER BY id"
+        )
+    ]
+
+
 # 保留原本的單一商品辨識功能
-def identify_product(weight_diff):
+def identify_product(weight_diff, *, connection: sqlite3.Connection | None = None):
     weight_diff = abs(weight_diff)
 
     candidates = [
-        product for product in PRODUCTS
+        product for product in _load_products(connection)
         if abs(weight_diff - product["weight"])
         / product["weight"] <= TOLERANCE
     ]
@@ -28,14 +41,15 @@ def identify_product(weight_diff):
 
 
 # 多包商品組合辨識
-def identify_products(weight_diff):
+def identify_products(weight_diff, *, connection: sqlite3.Connection | None = None):
     weight_diff = abs(weight_diff)
+    products = _load_products(connection)
     candidates = []
 
     for quantity in range(1, MAX_ITEMS + 1):
 
         for combo in combinations_with_replacement(
-            PRODUCTS, quantity
+            products, quantity
         ):
 
             total_weight = sum(
@@ -65,7 +79,7 @@ def identify_products(weight_diff):
 
 
 if __name__ == "__main__":
-
+    initialize_database()
     while True:
         weight = float(input("請輸入重量差(g)："))
 

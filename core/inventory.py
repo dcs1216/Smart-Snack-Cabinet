@@ -18,7 +18,7 @@ def find_available_candidates(
     if weight_diff_g <= 0:
         return []
 
-    candidates = identify_products(weight_diff_g)
+    candidates = identify_products(weight_diff_g, connection=connection)
     if not candidates:
         return []
 

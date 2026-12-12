@@ -65,6 +65,7 @@ class CabinetStateMachine:
         self._current_weight_g: float | None = None
         self._baseline_weight_g: float | None = None
         self._session: _Taking | _Alert | None = None
+        self._registering = False
 
     @property
     def state(self) -> str:
@@ -76,8 +77,9 @@ class CabinetStateMachine:
 
     def scan_card(self, rfid_uid: str) -> list[CabinetUpdate]:
         now = self._clock()
+        self._sync_registration()
         updates = self._expire(now)
-        if self._session is not None:
+        if self._registering or self._session is not None:
             return updates
 
         user = self._find_user(rfid_uid=rfid_uid)
@@ -101,12 +103,27 @@ class CabinetStateMachine:
         self, weight_g: float | None, *, stable: bool
     ) -> list[CabinetUpdate]:
         now = self._clock()
-        updates = self._expire(now)
         measured_weight = (
             weight_g
             if stable and weight_g is not None and isfinite(weight_g)
             else None
         )
+        with closing(connect_database(self._database_path)) as connection:
+            with connection:
+                connection.execute(
+                    """
+                    UPDATE scale_state
+                    SET weight_g = coalesce(?, weight_g), stable = ?,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE id = 1
+                    """,
+                    (measured_weight, int(measured_weight is not None)),
+                )
+            self._sync_registration(connection)
+
+        updates = self._expire(now)
+        if self._registering:
+            return updates
         self._current_weight_g = measured_weight
 
         if isinstance(self._session, _Taking):
@@ -142,6 +159,7 @@ class CabinetStateMachine:
         return updates
 
     def press_button(self, button_id: str) -> list[CabinetUpdate]:
+        self._sync_registration()
         updates = self._expire(self._clock())
         session = self._session
         if not isinstance(session, _Alert):
@@ -165,7 +183,31 @@ class CabinetStateMachine:
         return updates
 
     def tick(self) -> list[CabinetUpdate]:
+        self._sync_registration()
         return self._expire(self._clock())
+
+    def _sync_registration(
+        self, connection: sqlite3.Connection | None = None
+    ) -> None:
+        if connection is None:
+            with closing(connect_database(self._database_path)) as connection:
+                self._sync_registration(connection)
+            return
+
+        mode = connection.execute(
+            "SELECT mode FROM scale_state WHERE id = 1"
+        ).fetchone()[0]
+        registering = mode == "register"
+        if registering == self._registering:
+            return
+
+        self._registering = registering
+        self._current_weight_g = None
+        self._baseline_weight_g = None
+        # Registration changes would contaminate an in-progress weigh-in.
+        # An existing alert already has a measured delta and keeps its timer.
+        if isinstance(self._session, _Taking):
+            self._session = None
 
     def _expire(self, now: float) -> list[CabinetUpdate]:
         session = self._session
