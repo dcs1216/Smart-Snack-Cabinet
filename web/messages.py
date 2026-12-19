@@ -18,7 +18,10 @@ HELP = (
     "・補貨 名稱 包數　例：補貨 乖乖 5\n"
     "・待確認　看辨識不出來的紀錄\n"
     "・確認 編號 名稱 包數　例：確認 12 乖乖 1\n"
-    "・略過 編號　不記帳\n"
+    "・確認歸還 編號 名稱 包數　處理歸還待確認\n"
+    "・確認損失 編號 名稱 包數　處理未認領損失\n"
+    "・異常歸還 編號　確認整筆未認領商品已放回\n"
+    "・略過 編號　確認實體庫存已復原後不記帳\n"
     "・說明　顯示這段說明"
 )
 
@@ -27,6 +30,9 @@ MIN_DELTA_G = 3.0
 
 
 # ---------- 推播內容 ----------
+
+from photo_access import signed_photo_url
+
 
 def notification_messages(item: dict) -> list[dict]:
     """依通知種類產生訊息；回傳空 list 代表不推播（但仍標記為已處理）。"""
@@ -40,22 +46,38 @@ def notification_messages(item: dict) -> list[dict]:
             return []  # 自首的結帳由事件通知負責
         return [_text(f"🍪 {item['user_name']} 拿了 {db.transaction_items_text(item['id'])}，記帳 {item['total_amount']} 元")]
 
+    if src == "return":
+        return [_text(f"📦 {item['user_name']} 歸還 {db.return_items_text(item['id'])}，帳款扣減 {item['total_refund']} 元")]
+
     # src == "event"
-    weight = f"{round(item['weight_diff_g'], 1)} g" if item.get("weight_diff_g") is not None else "不明"
+    weight = f"{abs(round(item['weight_diff_g'], 1))} g" if item.get("weight_diff_g") is not None else "不明"
     if item["event_type"] == "unauthorized_removal" and item["status"] == "unclaimed":
         msgs = [_text(f"🚨 抓到偷吃！\n時間：{item['tw_time']}\n重量少了：{weight}\n沒有人自首，已列入不明人士偷吃（#{item['id']}）")]
+        loss = db.loss_details(item['id'])
+        if item.get('reason') == 'loss_recorded':
+            msgs[0]['text'] += f"\n已扣庫存：{loss['items']}（損失 {loss['amount']} 元），不記個人帳款。"
+        elif (item.get('reason') or '').startswith('loss_'):
+            msgs[0]['text'] += f"\n尚未扣庫存，請核對實物後輸入：確認損失 {item['id']} 名稱 包數"
+        else:
+            msgs[0]['text'] += "\n舊版事件，未自動扣庫存。"
         name = db.photo_name(item.get("photo_path"))
         if name and PUBLIC_BASE_URL.startswith("https://"):
-            msgs.append({"type": "image", "url": f"{PUBLIC_BASE_URL}/photos/{name}"})
+            msgs.append({"type": "image", "url": signed_photo_url(name)})
         return msgs
 
     if item["event_type"] == "unauthorized_removal" and item["status"] == "resolved":
+        if item.get('reason') == 'loss_returned':
+            return [_text(f"📦 異常事件 #{item['id']} 商品已歸還，庫存恢復，無個人退款。")]
+        if item.get('reason') == 'restored_before_timeout':
+            return [_text(f"✅ 異常事件 #{item['id']} 已在警報期間放回，未扣庫存或帳款。")]
         tx = db.transaction_for_event(item["id"])
         if not tx:
             return []  # 被管理者略過
         return [_text(f"✋ {item['user_name']} 自首了！\n拿了 {tx['items']}，記帳 {tx['total_amount']} 元")]
 
     # 待確認（辨識不出來）
+    if (item.get('reason') or '').startswith('return_'):
+        return [_text(f"❓ 歸還待確認（#{item['id']}）\n{item['user_name']} 放回約 {weight}；尚未加庫存或扣減帳款。\n請核對商品及原始交易後輸入：確認歸還 {item['id']} 名稱 包數\n若不接受歸還，請先停止硬體監測，再移除放入物品及核對庫存；重啟後再略過。")]
     return [_text(
         f"❓ 需要確認（#{item['id']}）\n{item['user_name'] or '有人'} 拿走約 {weight}，系統判斷不出是哪個零食\n"
         f"請回覆：確認 {item['id']} 名稱 包數\n或：略過 {item['id']}"
@@ -191,8 +213,10 @@ def handle_review_list() -> str:
     lines = ["❓ 待確認的紀錄"]
     for e in items:
         w = f"{round(e['weight_diff_g'], 1)} g" if e["weight_diff_g"] is not None else "不明重量"
-        lines.append(f"・#{e['id']}　{e['tw_time'][5:]}　{e['user_name']}　{w}")
-    lines.append("\n回覆「確認 編號 名稱 包數」或「略過 編號」")
+        reason = e.get('reason') or ''
+        kind = '歸還' if reason.startswith('return_') else ('庫存損失' if reason.startswith('loss_') else '拿取')
+        lines.append(f"・#{e['id']}　{e['tw_time'][5:]}　{e['user_name']}　{kind}　{w}")
+    lines.append("\n拿取：確認 編號 名稱 包數\n歸還：確認歸還 編號 名稱 包數\n庫存損失：確認損失 編號 名稱 包數\n略過前須核對實際庫存。")
     return "\n".join(lines)
 
 
@@ -207,6 +231,9 @@ def handle_confirm(text: str) -> str:
     event = next((e for e in db.review_events() if e["id"] == event_id), None)
     if not event:
         return f"#{event_id} 不是待確認的紀錄，傳「待確認」看清單"
+    reason = event.get('reason') or ''
+    if reason.startswith('return_') or reason.startswith('loss_'):
+        return "此事件不是購買，請使用「確認歸還」或「確認損失」。"
     quantities = {}
     for name, qty in zip(parts[2::2], parts[3::2]):
         product = db.find_product(name)
@@ -219,6 +246,42 @@ def handle_confirm(text: str) -> str:
     except ValueError as err:
         return f"記帳失敗：{err}"
     return f"✅ 已確認 #{event_id}：{event['user_name']} 記帳 {amount} 元"
+
+
+def handle_adjustment(text: str) -> str:
+    from core.returns import record_return, confirm_loss, return_loss
+    import sqlite3
+    parts=text.split()
+    cmd=parts[0]
+    if len(parts)<2 or not parts[1].isdigit():
+        return f"請輸入：{cmd} 編號" + (" 名稱 包數" if cmd!='異常歸還' else "")
+    eid=int(parts[1])
+    try:
+        if cmd=='異常歸還':
+            if len(parts)!=2:
+                return "請輸入：異常歸還 編號（先確認整筆商品已實際放回）"
+            names=return_loss(eid,database_path=db.DB_PATH)
+            return f"✅ #{eid} 已恢復庫存：{'、'.join(names)}，不退個人帳款。"
+        if len(parts)<4 or len(parts[2:])%2:
+            return f"請輸入：{cmd} 編號 名稱 包數（多種商品以名稱、數量成對輸入）"
+        quantities={}
+        for name,qty in zip(parts[2::2],parts[3::2]):
+            product=db.find_product(name)
+            if not product or not qty.isdigit() or int(qty)<=0:
+                return f"商品或數量錯誤：{name} {qty}"
+            quantities[product['id']]=quantities.get(product['id'],0)+int(qty)
+        if cmd=='確認損失':
+            names=confirm_loss(eid,quantities,database_path=db.DB_PATH)
+            return f"✅ #{eid} 已扣庫存：{'、'.join(names)}，不記個人帳款。"
+        event=db.get_event(eid)
+        if not event or not event['user_id']:
+            return "不是使用者歸還事件"
+        if event.get("reason") == "return_confirmed":
+            return f"#{eid} 已處理，未重複扣減帳款。"
+        _,amount,names=record_return(f"return-review:{eid}",event['user_id'],quantities,event_id=eid,database_path=db.DB_PATH)
+        return f"✅ #{eid} 已確認歸還：{'、'.join(names)}，帳款扣減 {amount} 元。"
+    except (ValueError,sqlite3.Error) as err:
+        return f"無法處理：{err}"
 
 
 def handle_dismiss(text: str) -> str:
@@ -294,6 +357,8 @@ def handle_command(text: str, line_user_id: str | None) -> str | None:
         return handle_restock(text)
     if text == "待確認":
         return handle_review_list()
+    if text.split() and text.split()[0] in ("確認歸還", "確認損失", "異常歸還"):
+        return handle_adjustment(text)
     if text.startswith("確認"):
         return handle_confirm(text)
     if text.startswith("略過"):

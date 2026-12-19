@@ -7,7 +7,7 @@ if __package__:
 else:
     from database import connect_database, initialize_database
 
-TOLERANCE = 0.10
+TOLERANCE = 0.05
 MAX_ITEMS = 3
 
 

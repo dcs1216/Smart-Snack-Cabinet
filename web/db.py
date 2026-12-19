@@ -82,20 +82,22 @@ def init_db() -> None:
 def balances(month: str) -> list[dict]:
     return _rows(
         f"""
-        SELECT u.id AS user_id, u.name,
-               COALESCE((SELECT SUM(t.total_amount) FROM transactions t
-                         WHERE t.user_id = u.id AND {TW_MONTH.format(col='t.occurred_at')} = ?), 0) AS owed,
-               COALESCE((SELECT SUM(ti.quantity) FROM transactions t
-                         JOIN transaction_items ti ON ti.transaction_id = t.id
-                         WHERE t.user_id = u.id AND {TW_MONTH.format(col='t.occurred_at')} = ?), 0) AS items,
-               (SELECT COUNT(*) FROM events e
-                WHERE e.user_id = u.id AND e.event_type = 'unauthorized_removal'
-                  AND {TW_MONTH.format(col='e.occurred_at')} = ?) AS thefts
-        FROM users u
-        ORDER BY owed DESC, u.id
-        """,
-        (month, month, month),
-    )
+        WITH net AS (
+            SELECT t.user_id, ti.quantity-COALESCE(SUM(ri.quantity),0) AS qty,
+                   (ti.quantity-COALESCE(SUM(ri.quantity),0))*ti.unit_price AS amount
+            FROM transactions t JOIN transaction_items ti ON ti.transaction_id=t.id
+            LEFT JOIN return_items ri ON ri.transaction_id=ti.transaction_id AND ri.product_id=ti.product_id
+            WHERE {TW_MONTH.format(col='t.occurred_at')}=?
+            GROUP BY ti.transaction_id,ti.product_id
+        )
+        SELECT u.id AS user_id,u.name,COALESCE(SUM(net.amount),0) AS owed,
+               COALESCE(SUM(net.qty),0) AS items,
+               (SELECT COUNT(*) FROM events e JOIN transactions t ON t.event_id=e.id
+                WHERE t.user_id=u.id AND e.event_type='unauthorized_removal'
+                  AND {TW_MONTH.format(col='e.occurred_at')}=?) AS thefts
+        FROM users u LEFT JOIN net ON net.user_id=u.id GROUP BY u.id
+        ORDER BY owed DESC,u.id
+        """, (month,month))
 
 
 def unclaimed_thefts(month: str) -> dict:
@@ -113,16 +115,18 @@ def unclaimed_thefts(month: str) -> dict:
 def user_bill(user_id: int, month: str) -> list[dict]:
     return _rows(
         f"""
-        SELECT p.name AS product, SUM(ti.quantity) AS qty, SUM(ti.quantity * ti.unit_price) AS amount
-        FROM transactions t
-        JOIN transaction_items ti ON ti.transaction_id = t.id
-        JOIN products p ON p.id = ti.product_id
-        WHERE t.user_id = ? AND {TW_MONTH.format(col='t.occurred_at')} = ?
-        GROUP BY p.id
-        ORDER BY amount DESC
-        """,
-        (user_id, month),
-    )
+        WITH net AS (
+            SELECT ti.product_id, ti.quantity-COALESCE(SUM(ri.quantity),0) AS qty,
+                   (ti.quantity-COALESCE(SUM(ri.quantity),0))*ti.unit_price AS amount
+            FROM transactions t JOIN transaction_items ti ON ti.transaction_id=t.id
+            LEFT JOIN return_items ri ON ri.transaction_id=ti.transaction_id AND ri.product_id=ti.product_id
+            WHERE t.user_id=? AND {TW_MONTH.format(col='t.occurred_at')}=?
+            GROUP BY ti.transaction_id,ti.product_id
+        )
+        SELECT p.name AS product,SUM(net.qty) AS qty,SUM(net.amount) AS amount
+        FROM net JOIN products p ON p.id=net.product_id GROUP BY p.id
+        HAVING SUM(net.qty)>0 ORDER BY amount DESC
+        """, (user_id,month))
 
 
 def popular_products(month: str) -> list[dict]:
@@ -164,6 +168,18 @@ def _items_text(transaction_id: int) -> str:
 
 
 def event_label(event_type: str, status: str, user_id, reason: str | None = None) -> str:
+    if reason == "loss_returned":
+        return "異常商品已歸還"
+    if reason == "restored_before_timeout":
+        return "警報期間已放回"
+    if reason == "loss_recorded":
+        return "未認領／已扣庫存"
+    if (reason or "").startswith("loss_"):
+        return "庫存損失待確認"
+    if reason == "return_confirmed":
+        return "歸還已確認"
+    if (reason or "").startswith("return_"):
+        return "歸還待確認"
     if reason == "dismissed_by_admin":
         return "已略過"
     if event_type == "unauthorized_removal":
@@ -213,7 +229,11 @@ def recent_activity(limit: int = 15) -> list[dict]:
                 )
             )
         else:
-            detail = f"重量少了 {round(e['weight_diff_g'], 1)} g" if e["weight_diff_g"] is not None else (e["reason"] or "")
+            delta = e["weight_diff_g"]
+            detail = (f"重量{'增加' if delta < 0 else '減少'} {abs(round(delta,1))} g" if delta is not None else (e["reason"] or ""))
+            loss = loss_details(e["id"])
+            if loss["items"]:
+                detail += f"｜{loss['items']}（{'已歸還' if e['reason']=='loss_returned' else '庫存損失'} {loss['amount']} 元）"
         label = event_label(e["event_type"], e["status"], e["user_id"], e["reason"])
         out.append({
             "key": f"ev-{e['id']}", "time": e["tw_time"], "sort": e["occurred_at"],
@@ -221,6 +241,11 @@ def recent_activity(limit: int = 15) -> list[dict]:
             "user": e["user_name"] or ("不明人士" if e["event_type"] == "unauthorized_removal" else "—"),
             "detail": detail, "amount": None, "photo": photo_name(e["photo_path"]),
         })
+    for r in _rows(f"""SELECT r.*,u.name AS user_name,{TW_TIME.format(col='r.occurred_at')} AS tw_time
+                       FROM returns r JOIN users u ON u.id=r.user_id ORDER BY r.id DESC LIMIT ?""",(limit,)):
+        out.append({"key":f"return-{r['id']}","time":r["tw_time"],"sort":r["occurred_at"],
+                    "label":"歸還", "kind":"restock", "user":r["user_name"],
+                    "detail":return_items_text(r["id"]),"amount":-r["total_refund"],"photo":None})
     out.sort(key=lambda r: r["sort"], reverse=True)
     return out[:limit]
 
@@ -235,10 +260,11 @@ def photo_name(photo_path: str | None) -> str | None:
 def review_events() -> list[dict]:
     """辨識不出來、需要人工確認的事件（必須知道是誰拿的）。"""
     return _rows(
-        f"""SELECT e.id, e.event_type, e.weight_diff_g, e.reason, u.id AS user_id, u.name AS user_name,
+        f"""SELECT e.id, e.event_type, e.weight_diff_g, e.reason, u.id AS user_id, COALESCE(u.name, '不明人士') AS user_name,
                    {TW_TIME.format(col='e.occurred_at')} AS tw_time
-            FROM events e JOIN users u ON u.id = e.user_id
-            WHERE e.status = 'pending' AND e.event_type IN ('pending_review', 'unauthorized_removal')
+            FROM events e LEFT JOIN users u ON u.id = e.user_id
+            WHERE (e.status = 'pending' AND e.user_id IS NOT NULL AND e.event_type IN ('pending_review', 'unauthorized_removal'))
+              OR (e.status='unclaimed' AND e.reason IN ('loss_unstable','loss_multiple_candidates','loss_no_candidate'))
             ORDER BY e.id"""
     )
 
@@ -275,6 +301,12 @@ def pending_notifications(include_tx: bool) -> list[dict]:
         ORDER BY e.id
         """
     )
+    items += _rows(f"""
+        SELECT 'return' AS source,r.id,'done' AS status,r.total_refund,u.name AS user_name,
+               {TW_TIME.format(col='r.occurred_at')} AS tw_time
+        FROM returns r JOIN users u ON u.id=r.user_id
+        WHERE NOT EXISTS (SELECT 1 FROM c_notifications n WHERE n.source='return' AND n.ref_id=r.id)
+        ORDER BY r.id""")
     if include_tx:
         items += _rows(
             f"""
@@ -450,3 +482,16 @@ def bind_line(name: str, line_user_id: str) -> bool:
         return True
     finally:
         conn.close()
+
+
+def loss_details(event_id: int) -> dict:
+    rows = _rows("""SELECT p.name,li.quantity,li.unit_price FROM loss_items li
+                    JOIN products p ON p.id=li.product_id WHERE li.event_id=?""", (event_id,))
+    return {"items":"、".join(f"{r['name']}×{r['quantity']}" for r in rows),
+            "amount":sum(r['quantity']*r['unit_price'] for r in rows)}
+
+
+def return_items_text(return_id: int) -> str:
+    rows=_rows("""SELECT p.name,SUM(ri.quantity) AS qty FROM return_items ri JOIN products p ON p.id=ri.product_id
+                   WHERE ri.return_id=? GROUP BY p.id""",(return_id,))
+    return "、".join(f"{r['name']}×{r['qty']}" for r in rows)
