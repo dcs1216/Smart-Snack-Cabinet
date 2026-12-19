@@ -70,3 +70,43 @@ CREATE TABLE IF NOT EXISTS restock_items (
     quantity INTEGER NOT NULL CHECK (typeof(quantity) = 'integer' AND quantity > 0),
     PRIMARY KEY (event_id, product_id)
 );
+
+
+-- 額外 RFID 卡片
+CREATE TABLE IF NOT EXISTS rfid_cards (
+    rfid_uid TEXT PRIMARY KEY NOT NULL
+        CHECK (length(trim(rfid_uid)) > 0),
+    user_id INTEGER NOT NULL
+        REFERENCES users(id) ON DELETE CASCADE
+);
+
+-- Inventory losses and refunds (additive migration, no historical backfill).
+CREATE TABLE IF NOT EXISTS loss_items (
+    event_id INTEGER NOT NULL REFERENCES events(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    quantity INTEGER NOT NULL CHECK(typeof(quantity)='integer' AND quantity > 0),
+    unit_price INTEGER NOT NULL CHECK(typeof(unit_price)='integer' AND unit_price >= 0),
+    PRIMARY KEY(event_id, product_id)
+);
+CREATE TABLE IF NOT EXISTS loss_returns (
+    event_id INTEGER PRIMARY KEY REFERENCES events(id),
+    occurred_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE IF NOT EXISTS returns (
+    id INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    event_id INTEGER UNIQUE REFERENCES events(id),
+    occurred_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    total_refund INTEGER NOT NULL CHECK(typeof(total_refund)='integer' AND total_refund >= 0)
+);
+CREATE TABLE IF NOT EXISTS return_items (
+    return_id INTEGER NOT NULL REFERENCES returns(id),
+    transaction_id INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL CHECK(typeof(quantity)='integer' AND quantity > 0),
+    unit_price INTEGER NOT NULL CHECK(typeof(unit_price)='integer' AND unit_price >= 0),
+    PRIMARY KEY(return_id, transaction_id, product_id),
+    FOREIGN KEY(transaction_id, product_id) REFERENCES transaction_items(transaction_id, product_id)
+);
+CREATE INDEX IF NOT EXISTS return_items_purchase_idx ON return_items(transaction_id, product_id);

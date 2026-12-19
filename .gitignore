@@ -3,3 +3,32 @@ __pycache__/
 /database/snack.db-*
 /simulation/
 /tests/
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+
+# Databases
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+
+# Runtime data and backups
+logs/
+photos/
+backups/
+*.bak
+*.log
+
+# Python environments and cache
+venv/
+.venv/
+*.pyc
+.pytest_cache/
+
+# Temporary files and videos
+*.zip
+*.mp4
+*.mov

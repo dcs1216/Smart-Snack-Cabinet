@@ -4,13 +4,32 @@
 """
 from flask import Flask, abort, jsonify, render_template, request, send_from_directory
 
+import os
 import db
+from config import LINE_TARGET_ID
+from photo_access import valid_photo_token
 import line_client
 from config import LINE_CHANNEL_SECRET, LOW_STOCK, PHOTO_DIR, PORT
 from messages import handle_command
 
 app = Flask(__name__)
 db.init_db()
+
+
+@app.before_request
+def restrict_public_access():
+    if os.getenv("PUBLIC_ONLY", "0") != "1":
+        return
+
+    if request.endpoint not in ("callback", "photo"):
+        abort(404)
+
+    if request.endpoint == "photo":
+        filename = request.view_args["filename"]
+        token = request.args.get("token", "")
+        if not valid_photo_token(filename, token):
+            abort(403)
+
 
 
 @app.get("/")
@@ -50,6 +69,10 @@ if LINE_CHANNEL_SECRET:
 
         @_handler.add(MessageEvent, message=TextMessageContent)
         def on_text(event):
+            if not LINE_TARGET_ID:
+                return
+            if getattr(event.source, "group_id", None) != LINE_TARGET_ID:
+                return
             answer = handle_command(event.message.text, getattr(event.source, "user_id", None))
             if answer:
                 line_client.reply(event.reply_token, [{"type": "text", "text": answer}])

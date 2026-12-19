@@ -11,9 +11,10 @@ from uuid import uuid4
 from .database import DEFAULT_DATABASE_PATH, connect_database
 from .inventory import find_available_candidates
 from .transaction import record_purchase
+from .returns import settle_loss, recognize_return
 
 
-TAKE_SECONDS = 10
+TAKE_SECONDS = 15
 SELF_REPORT_SECONDS = 10
 
 
@@ -37,11 +38,14 @@ class _Taking:
     last_weight_g: float | None = None
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Alert:
     event_id: int
     deadline: float
     weight_diff_g: float
+    start_weight_g: float
+    last_weight_g: float | None
+    invalidated: bool = False
 
 
 class CabinetStateMachine:
@@ -79,6 +83,39 @@ class CabinetStateMachine:
         now = self._clock()
         self._sync_registration()
         updates = self._expire(now)
+        if self._registering or any(u.kind == "unclaimed" for u in updates):
+            return updates
+        if isinstance(self._session, _Alert):
+            session = self._session
+            user = self._find_user(rfid_uid=rfid_uid)
+
+            if user is None:
+                updates.append(
+                    CabinetUpdate(
+                        "unknown_card",
+                        event_id=session.event_id
+                    )
+                )
+                return updates
+
+            if session.last_weight_g is None or session.invalidated:
+                return updates
+            delta = session.start_weight_g - session.last_weight_g
+            if delta <= self._threshold_g:
+                return updates
+            self._refresh_event_weight(session.event_id, delta)
+            update = self._settle_purchase(
+                user,
+                delta,
+                f"self-report:{session.event_id}",
+                session.event_id,
+            )
+
+            self._baseline_weight_g = session.last_weight_g
+            self._session = None
+            updates.append(update)
+            return updates
+
         if self._registering or self._session is not None:
             return updates
 
@@ -121,15 +158,26 @@ class CabinetStateMachine:
                 )
             self._sync_registration(connection)
 
+        if (isinstance(self._session, (_Taking, _Alert)) and not self._registering
+                and now < self._session.deadline):
+            self._session.last_weight_g = measured_weight
+        if (isinstance(self._session, _Alert) and measured_weight is not None
+                and not self._registering and now < self._session.deadline):
+            session = self._session
+            if not session.invalidated and abs(session.start_weight_g - measured_weight) <= min(2.0, self._threshold_g):
+                self._update_event(session.event_id, "resolved", None, "restored_before_timeout")
+                self._session = None
+                self._baseline_weight_g = measured_weight
+                self._current_weight_g = measured_weight
+                return [CabinetUpdate("alert_restored", event_id=session.event_id)]
         updates = self._expire(now)
         if self._registering:
             return updates
         self._current_weight_g = measured_weight
 
-        if isinstance(self._session, _Taking):
-            self._session.last_weight_g = measured_weight
+        if isinstance(self._session, (_Taking, _Alert)):
             return updates
-        if measured_weight is None or isinstance(self._session, _Alert):
+        if measured_weight is None:
             return updates
         if self._baseline_weight_g is None:
             self._baseline_weight_g = measured_weight
@@ -141,7 +189,8 @@ class CabinetStateMachine:
                 "unauthorized_removal", weight_diff_g
             )
             self._session = _Alert(
-                event_id, now + SELF_REPORT_SECONDS, weight_diff_g
+                event_id, now + SELF_REPORT_SECONDS, weight_diff_g,
+                self._baseline_weight_g, measured_weight
             )
             updates.append(
                 CabinetUpdate(
@@ -162,7 +211,7 @@ class CabinetStateMachine:
         self._sync_registration()
         updates = self._expire(self._clock())
         session = self._session
-        if not isinstance(session, _Alert):
+        if self._registering or not isinstance(session, _Alert):
             return updates
 
         user = self._find_user(button_id=button_id)
@@ -172,12 +221,19 @@ class CabinetStateMachine:
             )
             return updates
 
+        if session.last_weight_g is None or session.invalidated:
+            return updates
+        delta = session.start_weight_g - session.last_weight_g
+        if delta <= self._threshold_g:
+            return updates
+        self._refresh_event_weight(session.event_id, delta)
         update = self._settle_purchase(
             user,
-            session.weight_diff_g,
+            delta,
             f"self-report:{session.event_id}",
             session.event_id,
         )
+        self._baseline_weight_g = session.last_weight_g
         self._session = None
         updates.append(update)
         return updates
@@ -205,9 +261,11 @@ class CabinetStateMachine:
         self._current_weight_g = None
         self._baseline_weight_g = None
         # Registration changes would contaminate an in-progress weigh-in.
-        # An existing alert already has a measured delta and keeps its timer.
+        # Registration may contaminate the delta of an open alert.
         if isinstance(self._session, _Taking):
             self._session = None
+        elif isinstance(self._session, _Alert):
+            self._session.invalidated = True
 
     def _expire(self, now: float) -> list[CabinetUpdate]:
         session = self._session
@@ -215,14 +273,15 @@ class CabinetStateMachine:
             return []
 
         if isinstance(session, _Alert):
-            self._update_event(
-                session.event_id, "unclaimed", None, "self_report_timeout"
-            )
-            update = CabinetUpdate(
-                "unclaimed",
-                weight_diff_g=session.weight_diff_g,
-                event_id=session.event_id,
-            )
+            delta = (session.start_weight_g - session.last_weight_g
+                     if session.last_weight_g is not None and not self._registering and not session.invalidated else None)
+            if delta is not None and delta <= self._threshold_g:
+                delta = None
+            names = settle_loss(session.event_id, delta, database_path=self._database_path)
+            update = CabinetUpdate("unclaimed", weight_diff_g=delta,
+                                   event_id=session.event_id, product_names=names)
+            self._baseline_weight_g = session.last_weight_g if not self._registering else None
+            self._current_weight_g = self._baseline_weight_g
         else:
             update = self._finish_take(session)
             self._baseline_weight_g = session.last_weight_g
@@ -244,9 +303,13 @@ class CabinetStateMachine:
                 user, weight_diff_g, session.request_id
             )
         if weight_diff_g < -self._threshold_g:
-            return CabinetUpdate(
-                "weight_increased", user["id"], user["name"], weight_diff_g
-            )
+            try:
+                _, amount, names = recognize_return(session.request_id, user["id"], -weight_diff_g,
+                                                      database_path=self._database_path)
+                return CabinetUpdate("returned", user["id"], user["name"], weight_diff_g,
+                                     product_names=names, amount=amount)
+            except (ValueError, sqlite3.Error):
+                return self._pending_review(user, weight_diff_g, "return_needs_review")
         return CabinetUpdate(
             "no_purchase", user["id"], user["name"], weight_diff_g
         )
@@ -315,11 +378,14 @@ class CabinetStateMachine:
         self, *, rfid_uid: str | None = None, button_id: str | None = None
     ) -> sqlite3.Row | None:
         with closing(connect_database(self._database_path)) as connection:
-            return connection.execute(
-                "SELECT id, name FROM users "
-                "WHERE rfid_uid = ? OR button_id = ?",
-                (rfid_uid, button_id),
-            ).fetchone()
+            rows = connection.execute(
+                "SELECT u.id, u.name FROM users u "
+                "WHERE u.rfid_uid = ? OR u.button_id = ? "
+                "OR EXISTS (SELECT 1 FROM rfid_cards c "
+                "WHERE c.user_id = u.id AND c.rfid_uid = ?)",
+                (rfid_uid, button_id, rfid_uid),
+            ).fetchall()
+            return rows[0] if len(rows) == 1 else None
 
     def _create_event(
         self,
@@ -342,6 +408,10 @@ class CabinetStateMachine:
             ).lastrowid
             assert event_id is not None
             return event_id
+
+    def _refresh_event_weight(self, event_id, delta):
+        with closing(connect_database(self._database_path)) as connection, connection:
+            connection.execute("UPDATE events SET weight_diff_g=? WHERE id=? AND status='pending'", (delta, event_id))
 
     def _update_event(
         self, event_id: int, status: str, user_id: int | None, reason: str

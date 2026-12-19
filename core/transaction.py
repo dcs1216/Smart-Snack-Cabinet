@@ -61,6 +61,8 @@ def record_purchase(
                     AND event_type IN (
                         'unauthorized_removal', 'pending_review'
                     )
+                    AND status = 'pending'
+                    AND COALESCE(reason, '') NOT LIKE 'return_%'
                     AND (user_id IS NULL OR user_id = ?)
                 """,
                 (event_id, user_id),
@@ -128,7 +130,7 @@ def get_total_spent(
     """Return the sum of registered purchases for a user."""
     with closing(connect_database(database_path)) as connection:
         return connection.execute(
-            "SELECT COALESCE(SUM(total_amount), 0) FROM transactions "
-            "WHERE user_id = ?",
-            (user_id,),
+            "SELECT (SELECT COALESCE(SUM(total_amount),0) FROM transactions WHERE user_id=?) "
+            "- (SELECT COALESCE(SUM(total_refund),0) FROM returns WHERE user_id=?)",
+            (user_id,user_id),
         ).fetchone()[0]
